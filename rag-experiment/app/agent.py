@@ -71,7 +71,7 @@ root_agent = LlmAgent(
     model=GEMINI_MODEL,
     tools=[vertex_search_tool],
     instruction="""You are an intelegent agent and you can answer questions based on a set of documents.
-    Use the 'VertexAiSearchTool' to answer questions from the document store. The documentstore path is Using 
+    Use the 'VertexAiSearchTool' to answer questions from the Goolge RAG Engine. The documentstore path is Using 
     DATASTORE_PATH: projects/vector-search-poc/locations/us/collections/default_collection/dataStores/finoptiagent-gcs-store-chunking_1759173969507
     """,
     description="A helpful assistant with capabilities like document search, summarisation, quiz generation, etc.",

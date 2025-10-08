@@ -1,7 +1,12 @@
+import asyncio
+import os
 import logging
 import sys
-from google.cloud import discoveryengine_v1alpha as discoveryengine
-from google.api_core import client_options
+from google.adk.agents import LlmAgent
+from google.adk.runners import Runner
+from google.adk.sessions import InMemorySessionService
+from google.genai import types
+from google.adk.tools import VertexAiSearchTool
 from google.api_core import exceptions as google_exceptions
 
 # --- Setup basic logging ---
@@ -11,153 +16,110 @@ logging.basicConfig(
     stream=sys.stdout,
 )
 
+# --- Configuration ---
+# Ensure you are authenticated: `gcloud auth application-default login`
+# Please update these with your own project details.
+PROJECT_ID = os.environ.get("GOOGLE_CLOUD_PROJECT", "vector-search-poc")
+LOCATION = "us-central1"  # <<< FIX: Using a specific region like us-central1 is often more reliable than multi-regions like "us".
+DATASTORE_ID = "finoptiagent-gcs-store-chunking_1759173969507"
 
-def search_vertex_ai_app(
-    project_id: str,
-    location: str,
-    engine_id: str,
-    search_query: str,
-):
-    """
-    Invokes the Vertex AI Search app with robust logging and exception handling.
+# Format: projects/<PROJECT_ID>/locations/<REGION>/collections/default_collection/dataStores/<DATASTORE_ID>
+DATASTORE_PATH = (
+    f"projects/{PROJECT_ID}/locations/{LOCATION}/collections/default_collection/"
+    f"dataStores/{DATASTORE_ID}"
+)
+logging.info(f"Using DATASTORE_PATH: {DATASTORE_PATH}")
 
-    Args:
-        project_id: Your Google Cloud project ID.
-        location: The location of the Search app (e.g., "us" or "global").
-        engine_id: The ID of your Search app's engine.
-        search_query: The query text to search for.
+# Constants
+APP_NAME_VSEARCH = "search-chunked-data-gcs_app"
+USER_ID_VSEARCH = "user_vsearch_1"
+SESSION_ID_VSEARCH = "session_vsearch_1"
+AGENT_NAME_VSEARCH = "doc_qa_agent"
+# <<< FIX 3: Using a valid and recent Vertex AI model name.
+GEMINI_MODEL = "gemini-2.0-flash"
 
-    Returns:
-        The search response object on success, None on failure.
-    """
-    logging.info("--- Starting Vertex AI Search request ---")
+# <<< FIX 2: The keyword argument MUST be `data_store_path`.
+vertex_search_tool = VertexAiSearchTool(data_store_id=DATASTORE_PATH)
+
+# <<< FIX 1: Provide project and location to the LlmAgent so it knows how to call the Gemini model on Vertex AI.
+model_config = {"project": PROJECT_ID, "location": LOCATION}
+
+# Agent Definition
+doc_qa_agent = LlmAgent(
+    name=AGENT_NAME_VSEARCH,
+    model=GEMINI_MODEL,
+    model_config=model_config,  # <<< FIX 1 (continued): Pass the config here.
+    tools=[vertex_search_tool],
+    instruction=f"""You are a helpful assistant that answers questions based on information found in the document store.
+    Your datastore path is {DATASTORE_PATH}.
+    You MUST use the search tool to find relevant information before answering.
+    If the answer isn't in the documents, say that you couldn't find the information.
+    Provide citations for your answers from the search results.
+    """,
+    description="Answers questions using a specific Vertex AI Search datastore.",
+)
+
+# Session and Runner Setup
+session_service_vsearch = InMemorySessionService()
+runner_vsearch = Runner(
+    agent=doc_qa_agent, app_name=APP_NAME_VSEARCH, session_service=session_service_vsearch
+)
+
+# Agent Interaction Function
+async def call_vsearch_agent_async(query):
+    logging.info(f"--- Running Vertex AI Search Agent for query: '{query}' ---")
+    if "your-gcp-project-id" in DATASTORE_PATH: # A failsafe check
+        logging.error("Skipping execution: Please replace 'your-gcp-project-id' with your actual GCP Project ID.")
+        return
+
+    content = types.Content(role='user', parts=[types.Part(text=query)])
     try:
-        # Construct the regional API endpoint
-        if location == "global":
-            api_endpoint = "discoveryengine.googleapis.com"
-        else:
-            api_endpoint = f"{location}-discoveryengine.googleapis.com"
-        
-        client_options_config = client_options.ClientOptions(api_endpoint=api_endpoint)
-        
-        # Create a client with the correct endpoint
-        client = discoveryengine.SearchServiceClient(client_options=client_options_config)
-        logging.info(f"SearchServiceClient created successfully for endpoint: {api_endpoint}")
-
-        # Manually construct the serving config resource name
-        serving_config = (
-            f"projects/{project_id}/locations/{location}/collections/default_collection/"
-            f"engines/{engine_id}/servingConfigs/default_search"
-        )
-        logging.info(f"Constructed serving_config path: {serving_config}")
-
-        # Configure the request
-        request = discoveryengine.SearchRequest(
-            serving_config=serving_config,
-            query=search_query,
-            page_size=10,
-            content_search_spec=discoveryengine.SearchRequest.ContentSearchSpec(
-                summary_spec=discoveryengine.SearchRequest.ContentSearchSpec.SummarySpec(
-                    summary_result_count=5,
-                    include_citations=True,
-                ),
-                snippet_spec=discoveryengine.SearchRequest.ContentSearchSpec.SnippetSpec(
-                    return_snippet=True
-                )
-            )
-        )
-        logging.info(f"Executing search for query: '{search_query}'")
-
-        # Make the search API call
-        response = client.search(request)
-        logging.info("Search request completed successfully.")
-
-        # --- Process and print the response ---
-        print("\n" + "=" * 80)
-        if response.summary and response.summary.summary_text:
-            print(f"GENERATIVE SUMMARY:\n{response.summary.summary_text}")
-            
-            # --- FIX: USE THE CORRECT PATH TO CITATIONS and move log into safe block ---
-            citations = response.summary.summary_with_metadata.citation_metadata.citations
-            logging.info(f"Summary generated with {len(citations)} citations.")
-
-        else:
-            print("No summary was generated for this query.")
-            logging.warning("Response contained no summary.")
-        print("=" * 80)
-
-        # Print the search results
-        print("\nSEARCH RESULTS:")
-        logging.info(f"Found {len(response.results)} search results.")
-        if not response.results:
-            print("  No results found.")
-            
-        for i, result in enumerate(response.results):
-            doc_data = result.document.derived_struct_data
-            title = doc_data.get('title', 'N/A')
-            link = doc_data.get('link', 'N/A')
-            snippet = "N/A"
-            if 'snippets' in doc_data and doc_data['snippets']:
-                 snippet = doc_data['snippets'][0].get('snippet', 'N/A').strip()
-
-            print(f"  [{i+1}] Title: {title}")
-            print(f"      Link: {link}")
-            print(f"      Snippet: {snippet}")
-            print("-" * 40)
-        
-        return response
+        async for event in runner_vsearch.run_async(
+            user_id=USER_ID_VSEARCH, session_id=SESSION_ID_VSEARCH, new_message=content
+        ):
+            if event.is_final_response() and event.content and event.content.parts:
+                final_response_text = event.content.parts[0].text.strip()
+                logging.info(f"Agent Response: {final_response_text}")
+                if event.grounding_metadata:
+                    logging.info("Citations:")
+                    for attribution in event.grounding_metadata.grounding_attributions:
+                        # Grounding attributions from Vertex Search will often have a `web` attribute with uri and title.
+                        uri = attribution.web.uri if attribution.web else 'N/A'
+                        title = attribution.web.title if attribution.web else 'N/A'
+                        logging.info(f"  - Source: {uri} (Title: {title})")
 
     except google_exceptions.PermissionDenied as e:
-        logging.error(f"Permission Denied: Failed to authenticate.", exc_info=False)
-        print("\nERROR: Permission Denied. Ensure you have the correct permissions and have authenticated "
-              "correctly (e.g., by running 'gcloud auth application-default login').")
-        return None
+        logging.error(f"Permission Denied: Failed to authenticate with Vertex AI. Details: {e}", exc_info=True)
+        print("\nERROR: Permission Denied. Ensure you have authenticated (`gcloud auth application-default login`) and have the 'Vertex AI User' role.")
     except google_exceptions.InvalidArgument as e:
-        logging.error(f"Invalid Argument: The request was malformed.", exc_info=False)
-        print(f"\nERROR: Invalid Argument. Details: {e}")
-        return None
+        logging.error(f"Invalid Argument: The request was malformed. Details: {e}", exc_info=True)
+        print(f"\nERROR: Invalid Argument. Please check the datastore path and model name. Details: {e}")
     except Exception as e:
-        logging.error(f"An unexpected error occurred during the search request.", exc_info=True)
-        print(f"\nAn unexpected error occurred: {e}")
-        return None
+        logging.error(f"An unexpected error occurred: {e}", exc_info=True)
+        print(f"\nAn unexpected error occurred. Please check the logs for details.")
     finally:
-        logging.info("--- Vertex AI Search request finished ---")
+        logging.info("--- Vertex AI Search Agent request finished ---")
 
+# --- Run Example ---
+async def run_vsearch_example():
+    await session_service_vsearch.create_session(
+        app_name=APP_NAME_VSEARCH, user_id=USER_ID_VSEARCH, session_id=SESSION_ID_VSEARCH
+    )
 
+    # Replace with a question relevant to YOUR datastore content
+    await call_vsearch_agent_async("Summarize the main points in the design document for finops agentic platform.")
+    await call_vsearch_agent_async("how does finops agents can save cost for the customer")
+
+# Execute the example
 if __name__ == "__main__":
-    # --- YOUR CONFIGURATION (from screenshots) ---
-    PROJECT_ID = "912533822336"
-    LOCATION = "us"
-    ENGINE_ID = "searche-chunked-data-gcs_1759217500339"
-
-    logging.info("Starting interactive RAG Agent.")
-
-    while True:
-        try:
-            query = input("Please enter your question (or type 'exit' or 'quit' to stop): ")
-            if query.lower() in ["exit", "quit"]:
-                break
-            if not query:
-                print("Please enter a question.")
-                continue
-
-            # --- RUN THE SEARCH ---
-            search_response = search_vertex_ai_app(
-                project_id=PROJECT_ID,
-                location=LOCATION,
-                engine_id=ENGINE_ID,
-                search_query=query,
-            )
-
-            if search_response:
-                print("\nScript finished successfully.")
-            else:
-                print("\nScript finished with errors. Please check the log messages above for details.")
-        except KeyboardInterrupt:
-            print("\nExiting application.")
-            break
-        except Exception as e:
-            logging.error(f"An unexpected error occurred in the main loop: {e}", exc_info=True)
-            print("An unexpected error occurred. Please check the logs and restart the application.")
-
-    logging.info("RAG Agent application stopped.")
+    try:
+        logging.info("Starting RAG Agent example.")
+        asyncio.run(run_vsearch_example())
+        logging.info("RAG Agent example finished successfully.")
+    except RuntimeError as e:
+        if "cannot be called from a running event loop" in str(e):
+            logging.warning("Skipping execution in running event loop (like Colab/Jupyter). Run locally.")
+        else:
+            logging.error(f"A runtime error occurred: {e}", exc_info=True)
+    except Exception as e:
+        logging.error(f"An unexpected error occurred in the main execution block: {e}", exc_info=True)
