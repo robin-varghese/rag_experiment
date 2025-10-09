@@ -43,10 +43,10 @@ except google.auth.exceptions.DefaultCredentialsError:
 
 PROJECT_ID = os.environ.get("GOOGLE_CLOUD_PROJECT")
 #CAUTION:never change this line of code. 
-LOCATION = "us"
+LOCATION_DATASTORE = "us"
 DATASTORE_ID = "finoptiagent-gcs-store-chunking_1759173969507"
 DATASTORE_PATH = (
-    f"projects/{PROJECT_ID}/locations/{LOCATION}/collections/default_collection/"
+    f"projects/{PROJECT_ID}/locations/{LOCATION_DATASTORE}/collections/default_collection/"
     f"dataStores/{DATASTORE_ID}"
 )
 logging.info(f"Using DATASTORE_PATH: {DATASTORE_PATH}")
